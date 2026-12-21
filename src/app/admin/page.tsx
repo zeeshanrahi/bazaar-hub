@@ -1,62 +1,30 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import Link from "next/link";
-import { onAuthStateChanged, User as FirebaseUser } from "firebase/auth";
+import React, { useEffect, useState, useCallback } from "react";
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  signOut,
+  type User,
+} from "firebase/auth";
 import {
   collection,
-  deleteDoc,
   doc,
+  getDoc,
   getDocs,
+  setDoc,
   updateDoc,
+  deleteDoc,
+  serverTimestamp,
 } from "firebase/firestore";
-import {
-  Shield,
-  ArrowLeft,
-  RefreshCw,
-  Trash2,
-  Package,
-  ShoppingBag,
-  IndianRupee,
-} from "lucide-react";
-import Navbar from "@/components/Navbar";
 import { auth, db } from "@/lib/firebase";
 
-interface AdminProduct {
-  id: string;
-  title?: string;
-  category?: string;
-  price?: number;
-  stock?: number;
-  sellerName?: string;
-}
+const PRIMARY_ADMIN_EMAIL = "zeeshanrahi146@gmail.com";
+const PRIMARY_ADMIN_PASSWORD = "@zeeshanrahi76";
 
-interface AdminOrderItem {
-  productId: string;
-  title: string;
-  price: number;
-  quantity: number;
-}
-
-interface AdminOrder {
-  id: string;
-  userEmail?: string;
-  totalAmount?: number;
-  subtotal?: number;
-  paymentMethod?: string;
-  status?: string;
-  customer?: {
-    fullName?: string;
-    city?: string;
-    pincode?: string;
-  };
-  items?: AdminOrderItem[];
-  createdAt?: {
-    seconds?: number;
-  };
-}
-
-const ADMIN_STATUS_OPTIONS = [
+const ORDER_STATUSES = [
   "Confirmed",
   "Packed",
   "Shipped",
@@ -64,298 +32,659 @@ const ADMIN_STATUS_OPTIONS = [
   "Cancelled",
 ] as const;
 
-export default function AdminDashboardPage() {
-  const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
-  const [authChecked, setAuthChecked] = useState(false);
+type OrderStatus = (typeof ORDER_STATUSES)[number];
 
-  const [products, setProducts] = useState<AdminProduct[]>([]);
-  const [orders, setOrders] = useState<AdminOrder[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+interface OrderItem {
+  title?: string;
+  name?: string;
+  quantity?: number;
+  qty?: number;
+  price?: number;
+}
 
-  const loadAdminData = useCallback(async () => {
-    setLoading(true);
-    setErrorMsg(null);
-    try {
-      const [pSnap, oSnap] = await Promise.all([
-        getDocs(collection(db, "products")),
-        getDocs(collection(db, "orders")),
-      ]);
+interface OrderRecord {
+  id: string;
+  userId?: string;
+  customerName?: string;
+  customerEmail?: string;
+  city?: string;
+  totalAmount?: number;
+  paymentMethod?: string;
+  status?: string;
+  items?: OrderItem[];
+}
 
-      const pList: AdminProduct[] = pSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<AdminProduct, "id">),
-      }));
+interface ProductRecord {
+  id: string;
+  title?: string;
+  category?: string;
+  sellerName?: string;
+  stock?: number;
+  price?: number;
+}
 
-      const oList: AdminOrder[] = oSnap.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<AdminOrder, "id">),
-      }));
+interface AdminRecord {
+  email: string;
+  role: string;
+  protected?: boolean;
+}
 
-      oList.sort(
-        (a, b) => (b.createdAt?.seconds || 0) - (a.createdAt?.seconds || 0)
-      );
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
 
-      setProducts(pList);
-      setOrders(oList);
-    } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : "Admin data load karne mein error aaya.";
-      setErrorMsg(msg);
-    } finally {
-      setLoading(false);
-    }
+export default function AdminPage() {
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [isAuthorizedAdmin, setIsAuthorizedAdmin] = useState<boolean>(false);
+  const [checkingAdmin, setCheckingAdmin] = useState<boolean>(false);
+
+  // Admin login form state
+  const [loginEmail, setLoginEmail] = useState<string>(PRIMARY_ADMIN_EMAIL);
+  const [loginPassword, setLoginPassword] = useState<string>(PRIMARY_ADMIN_PASSWORD);
+  const [loginBusy, setLoginBusy] = useState<boolean>(false);
+  const [loginMessage, setLoginMessage] = useState<string>("");
+
+  // Dashboard data state
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [products, setProducts] = useState<ProductRecord[]>([]);
+  const [admins, setAdmins] = useState<AdminRecord[]>([]);
+  const [dataLoading, setDataLoading] = useState<boolean>(false);
+  const [statusBanner, setStatusBanner] = useState<string>("");
+  const [errorBanner, setErrorBanner] = useState<string>("");
+
+  // Add new admin form state
+  const [newAdminEmail, setNewAdminEmail] = useState<string>("");
+  const [newAdminPassword, setNewAdminPassword] = useState<string>("");
+  const [createAuthAccount, setCreateAuthAccount] = useState<boolean>(true);
+  const [addingAdmin, setAddingAdmin] = useState<boolean>(false);
+
+  const ensurePrimaryAdminDoc = useCallback(async () => {
+    const primaryRef = doc(db, "admins", PRIMARY_ADMIN_EMAIL);
+    await setDoc(
+      primaryRef,
+      {
+        email: PRIMARY_ADMIN_EMAIL,
+        role: "super_admin",
+        protected: true,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
   }, []);
 
+  const loadDashboardData = useCallback(async () => {
+    setDataLoading(true);
+    setErrorBanner("");
+    try {
+      await ensurePrimaryAdminDoc();
+
+      const [ordersSnap, productsSnap, adminsSnap] = await Promise.all([
+        getDocs(collection(db, "orders")),
+        getDocs(collection(db, "products")),
+        getDocs(collection(db, "admins")),
+      ]);
+
+      const loadedOrders: OrderRecord[] = ordersSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<OrderRecord, "id">),
+      }));
+
+      const loadedProducts: ProductRecord[] = productsSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ProductRecord, "id">),
+      }));
+
+      const loadedAdminsMap = new Map<string, AdminRecord>();
+      loadedAdminsMap.set(PRIMARY_ADMIN_EMAIL, {
+        email: PRIMARY_ADMIN_EMAIL,
+        role: "super_admin",
+        protected: true,
+      });
+
+      adminsSnap.docs.forEach((d) => {
+        const raw = d.data() as Partial<AdminRecord>;
+        const em = normalizeEmail(raw.email || d.id);
+        if (em) {
+          loadedAdminsMap.set(em, {
+            email: em,
+            role: em === PRIMARY_ADMIN_EMAIL ? "super_admin" : raw.role || "admin",
+            protected: em === PRIMARY_ADMIN_EMAIL ? true : Boolean(raw.protected),
+          });
+        }
+      });
+
+      setOrders(loadedOrders);
+      setProducts(loadedProducts);
+      setAdmins(Array.from(loadedAdminsMap.values()));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to load admin data.";
+      setErrorBanner(msg);
+    } finally {
+      setDataLoading(false);
+    }
+  }, [ensurePrimaryAdminDoc]);
+
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
       setCurrentUser(user);
-      setAuthChecked(true);
-      if (user) {
-        loadAdminData();
-      } else {
-        setProducts([]);
-        setOrders([]);
-        setLoading(false);
+      setAuthLoading(false);
+
+      if (!user?.email) {
+        setIsAuthorizedAdmin(false);
+        return;
+      }
+
+      setCheckingAdmin(true);
+      setErrorBanner("");
+      try {
+        const userEmail = normalizeEmail(user.email);
+
+        if (userEmail === PRIMARY_ADMIN_EMAIL) {
+          await ensurePrimaryAdminDoc();
+          setIsAuthorizedAdmin(true);
+          await loadDashboardData();
+        } else {
+          const adminDocRef = doc(db, "admins", userEmail);
+          const adminSnap = await getDoc(adminDocRef);
+          const allowed = adminSnap.exists();
+          setIsAuthorizedAdmin(allowed);
+          if (allowed) {
+            await loadDashboardData();
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Could not verify admin role.";
+        setErrorBanner(msg);
+        setIsAuthorizedAdmin(false);
+      } finally {
+        setCheckingAdmin(false);
       }
     });
-    return () => unsub();
-  }, [loadAdminData]);
 
-  const handleStatusChange = async (orderId: string, nextStatus: string) => {
-    setBusyId(orderId);
+    return () => unsubscribe();
+  }, [ensurePrimaryAdminDoc, loadDashboardData]);
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginBusy(true);
+    setLoginMessage("");
+    setErrorBanner("");
+
+    const emailClean = normalizeEmail(loginEmail);
+    const passwordClean = loginPassword;
+
+    if (!emailClean || !passwordClean) {
+      setLoginMessage("Please enter both admin email and password.");
+      setLoginBusy(false);
+      return;
+    }
+
     try {
-      await updateDoc(doc(db, "orders", orderId), { status: nextStatus });
-      setOrders((prev) =>
-        prev.map((o) => (o.id === orderId ? { ...o, status: nextStatus } : o))
-      );
-    } catch {
-      // Ignore update errors
+      await signInWithEmailAndPassword(auth, emailClean, passwordClean);
+      setLoginMessage("Signed in successfully.");
+    } catch (err: unknown) {
+      const code =
+        typeof err === "object" && err !== null && "code" in err
+          ? String((err as { code?: string }).code)
+          : "";
+
+      // If primary admin account does not exist yet in Firebase Auth, initialize it with configured password
+      if (
+        emailClean === PRIMARY_ADMIN_EMAIL &&
+        passwordClean === PRIMARY_ADMIN_PASSWORD &&
+        (code === "auth/user-not-found" || code === "auth/invalid-credential")
+      ) {
+        try {
+          await createUserWithEmailAndPassword(auth, emailClean, passwordClean);
+          await ensurePrimaryAdminDoc();
+          setLoginMessage("Primary admin account initialized and signed in.");
+        } catch (createErr) {
+          const cMsg =
+            createErr instanceof Error
+              ? createErr.message
+              : "Could not initialize primary admin account.";
+          setLoginMessage(cMsg);
+        }
+      } else {
+        const msg = err instanceof Error ? err.message : "Invalid email or password.";
+        setLoginMessage(msg);
+      }
     } finally {
-      setBusyId(null);
+      setLoginBusy(false);
+    }
+  };
+
+  const handleOrderStatusChange = async (orderId: string, nextStatus: OrderStatus) => {
+    setStatusBanner("");
+    setErrorBanner("");
+    try {
+      await updateDoc(doc(db, "orders", orderId), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      setOrders((prev) =>
+        prev.map((ord) => (ord.id === orderId ? { ...ord, status: nextStatus } : ord))
+      );
+      setStatusBanner(`Order ${orderId} status updated to ${nextStatus}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update order status.";
+      setErrorBanner(msg);
     }
   };
 
   const handleDeleteProduct = async (productId: string) => {
-    setBusyId(productId);
+    setStatusBanner("");
+    setErrorBanner("");
     try {
       await deleteDoc(doc(db, "products", productId));
       setProducts((prev) => prev.filter((p) => p.id !== productId));
-    } catch {
-      // Ignore delete errors
-    } finally {
-      setBusyId(null);
+      setStatusBanner(`Product ${productId} deleted.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to delete product.";
+      setErrorBanner(msg);
     }
   };
 
-  const totalRevenue = orders
-    .filter((o) => (o.status || "").toLowerCase() !== "cancelled")
-    .reduce((sum, o) => sum + Number(o.totalAmount ?? o.subtotal ?? 0), 0);
+  const handleAddAdmin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatusBanner("");
+    setErrorBanner("");
 
-  return (
-    <div className="min-h-screen bg-[#eaeded] text-gray-900">
-      <Navbar />
+    const emailClean = normalizeEmail(newAdminEmail);
+    if (!emailClean || !emailClean.includes("@")) {
+      setErrorBanner("Please enter a valid admin email address.");
+      return;
+    }
 
-      <main className="mx-auto max-w-[1400px] px-4 py-6">
-        <div className="mb-4 flex items-center justify-between">
-          <Link
-            href="/products"
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#007185] hover:underline"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Back to Storefront
-          </Link>
+    setAddingAdmin(true);
+    try {
+      const isPrimary = emailClean === PRIMARY_ADMIN_EMAIL;
+      await setDoc(
+        doc(db, "admins", emailClean),
+        {
+          email: emailClean,
+          role: isPrimary ? "super_admin" : "admin",
+          protected: isPrimary,
+          createdAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
 
-          {currentUser && (
-            <button
-              type="button"
-              onClick={loadAdminData}
-              className="inline-flex items-center gap-1.5 rounded border border-gray-300 bg-white px-3 py-1.5 text-xs font-semibold text-gray-800 hover:bg-gray-50"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Refresh Data
-            </button>
-          )}
-        </div>
+      let note = `Added ${emailClean} to admins list.`;
 
-        <div className="mb-5 flex items-center gap-2">
-          <Shield className="h-6 w-6 text-[#232f3e]" />
-          <h1 className="text-2xl font-bold text-gray-900">
-            BazaarHub Admin Dashboard
-          </h1>
-        </div>
+      if (createAuthAccount && newAdminPassword.trim().length >= 6) {
+        // Note: Client SDK createUserWithEmailAndPassword signs in the newly created user.
+        // We sign back in as primary admin if current session switches.
+        const previousUserEmail = currentUser?.email ? normalizeEmail(currentUser.email) : "";
+        await createUserWithEmailAndPassword(auth, emailClean, newAdminPassword.trim());
+        note = `Added ${emailClean} as admin and created Auth account.`;
 
-        {authChecked && !currentUser ? (
-          <div className="rounded-md border border-gray-200 bg-white p-8 text-center shadow-sm">
-            <p className="text-sm text-gray-700">
-              Admin dashboard access karne ke liye pehle Sign In karein.
-            </p>
-            <Link
-              href="/login"
-              className="mt-4 inline-block rounded-md bg-[#ffd814] px-6 py-2 text-sm font-bold text-gray-900 hover:bg-[#f7ca00]"
-            >
-              Sign In
-            </Link>
-          </div>
-        ) : loading ? (
-          <div className="rounded-md border border-gray-200 bg-white p-8 text-center text-sm text-gray-600 shadow-sm">
-            Loading admin metrics...
-          </div>
-        ) : errorMsg ? (
-          <div className="rounded-md border border-red-200 bg-red-50 p-4 text-xs font-medium text-red-700">
-            {errorMsg}
-          </div>
-        ) : (
-          <div className="space-y-6">
-            {/* KPI Cards */}
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div className="flex items-center justify-between rounded-md border border-gray-200 bg-white p-5 shadow-sm">
-                <div>
-                  <p className="text-xs font-semibold text-gray-500">
-                    Total Revenue (Active)
-                  </p>
-                  <p className="mt-1 text-2xl font-bold text-gray-900">
-                    ₹{totalRevenue.toLocaleString("en-IN")}
-                  </p>
-                </div>
-                <IndianRupee className="h-8 w-8 text-green-700" />
-              </div>
+        if (previousUserEmail === PRIMARY_ADMIN_EMAIL) {
+          await signInWithEmailAndPassword(auth, PRIMARY_ADMIN_EMAIL, PRIMARY_ADMIN_PASSWORD);
+        }
+      } else {
+        try {
+          await sendPasswordResetEmail(auth, emailClean);
+          note = `Added ${emailClean} to admins and sent password setup/reset email.`;
+        } catch {
+          note = `Added ${emailClean} to admins list (create user in Firebase Auth or set password as needed).`;
+        }
+      }
 
-              <div className="flex items-center justify-between rounded-md border border-gray-200 bg-white p-5 shadow-sm">
-                <div>
-                  <p className="text-xs font-semibold text-gray-500">
-                    Total Orders
-                  </p>
-                  <p className="mt-1 text-2xl font-bold text-gray-900">
-                    {orders.length}
-                  </p>
-                </div>
-                <ShoppingBag className="h-8 w-8 text-[#007185]" />
-              </div>
+      setNewAdminEmail("");
+      setNewAdminPassword("");
+      setStatusBanner(note);
+      await loadDashboardData();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to add new admin.";
+      setErrorBanner(msg);
+    } finally {
+      setAddingAdmin(false);
+    }
+  };
 
-              <div className="flex items-center justify-between rounded-md border border-gray-200 bg-white p-5 shadow-sm">
-                <div>
-                  <p className="text-xs font-semibold text-gray-500">
-                    Firestore Products
-                  </p>
-                  <p className="mt-1 text-2xl font-bold text-gray-900">
-                    {products.length}
-                  </p>
-                </div>
-                <Package className="h-8 w-8 text-[#232f3e]" />
-              </div>
+  const handleSendPasswordLink = async (targetEmail: string) => {
+    setStatusBanner("");
+    setErrorBanner("");
+    try {
+      await sendPasswordResetEmail(auth, normalizeEmail(targetEmail));
+      setStatusBanner(`Password reset/setup email sent to ${targetEmail}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not send password email.";
+      setErrorBanner(msg);
+    }
+  };
+
+  const handleRemoveAdmin = async (targetEmail: string) => {
+    const clean = normalizeEmail(targetEmail);
+    if (clean === PRIMARY_ADMIN_EMAIL) {
+      setErrorBanner(`${PRIMARY_ADMIN_EMAIL} is protected and cannot be deleted.`);
+      return;
+    }
+
+    setStatusBanner("");
+    setErrorBanner("");
+    try {
+      await deleteDoc(doc(db, "admins", clean));
+      setAdmins((prev) => prev.filter((a) => normalizeEmail(a.email) !== clean));
+      setStatusBanner(`Removed admin access for ${clean}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to remove admin.";
+      setErrorBanner(msg);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+    setIsAuthorizedAdmin(false);
+    setOrders([]);
+    setProducts([]);
+    setAdmins([]);
+  };
+
+  if (authLoading || checkingAdmin) {
+    return (
+      <main className="mx-auto max-w-6xl p-6">
+        <p className="text-sm text-gray-600">Checking admin session...</p>
+      </main>
+    );
+  }
+
+  if (!currentUser) {
+    return (
+      <main className="mx-auto max-w-md p-6">
+        <div className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
+          <h1 className="text-xl font-bold text-gray-900">BazaarHub Admin Login</h1>
+          <p className="mt-1 text-sm text-gray-600">
+            Sign in with admin email and password to access the dashboard.
+          </p>
+
+          <form onSubmit={handleAdminLogin} className="mt-4 space-y-4">
+            <div>
+              <label className="block text-sm font-medium text-gray-700">Admin Email</label>
+              <input
+                type="email"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                required
+                className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
+              />
             </div>
 
-            {/* All Orders Table/List */}
-            <section className="rounded-md border border-gray-200 bg-white p-6 shadow-sm">
-              <h2 className="mb-4 border-b border-gray-200 pb-3 text-lg font-bold text-gray-900">
-                All Orders ({orders.length})
-              </h2>
+            <div>
+              <label className="block text-sm font-medium text-gray-700">Password</label>
+              <input
+                type="password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                required
+                className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
+              />
+            </div>
 
-              {orders.length === 0 ? (
-                <p className="text-xs text-gray-500">
-                  Abhi koi order record nahi hai.
-                </p>
-              ) : (
-                <div className="space-y-3">
-                  {orders.map((order) => (
-                    <div
-                      key={order.id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-gray-200 p-4 text-xs"
-                    >
-                      <div>
-                        <p className="font-bold text-gray-900">
-                          Order #{order.id} • ₹
-                          {Number(
-                            order.totalAmount ?? order.subtotal ?? 0
-                          ).toLocaleString("en-IN")}{" "}
-                          • {order.paymentMethod || "COD"}
-                        </p>
-                        <p className="mt-1 text-gray-600">
-                          {(order.items || [])
-                            .map((i) => `${i.title} × ${i.quantity}`)
-                            .join(", ")}
-                        </p>
-                        <p className="mt-0.5 text-gray-500">
-                          Customer: {order.customer?.fullName || order.userEmail || "User"}{" "}
-                          {order.customer?.city ? `(${order.customer.city})` : ""}
-                        </p>
-                      </div>
+            <button
+              type="submit"
+              disabled={loginBusy}
+              className="w-full rounded-lg bg-black px-4 py-2 text-sm font-medium text-white hover:bg-gray-800 disabled:opacity-50"
+            >
+              {loginBusy ? "Signing in..." : "Sign In to Admin"}
+            </button>
+          </form>
 
-                      <div className="flex items-center gap-2">
-                        <label className="font-semibold text-gray-700">
-                          Status:
-                        </label>
-                        <select
-                          disabled={busyId === order.id}
-                          value={order.status || "Confirmed"}
-                          onChange={(e) =>
-                            handleStatusChange(order.id, e.target.value)
-                          }
-                          className="rounded border border-gray-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-gray-900"
-                        >
-                          {ADMIN_STATUS_OPTIONS.map((st) => (
-                            <option key={st} value={st}>
-                              {st}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                  ))}
+          {loginMessage && (
+            <p className="mt-3 text-sm text-amber-700">{loginMessage}</p>
+          )}
+        </div>
+      </main>
+    );
+  }
+
+  if (!isAuthorizedAdmin) {
+    return (
+      <main className="mx-auto max-w-lg p-6">
+        <div className="rounded-xl border border-red-200 bg-red-50 p-6">
+          <h1 className="text-lg font-bold text-red-900">Access Denied</h1>
+          <p className="mt-2 text-sm text-red-700">
+            Signed-in account ({currentUser.email}) does not have admin permission.
+          </p>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="mt-4 rounded-lg bg-red-700 px-4 py-2 text-sm font-medium text-white hover:bg-red-800"
+          >
+            Sign Out
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="mx-auto max-w-6xl space-y-8 p-6">
+      {/* Top Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900">BazaarHub Admin Panel</h1>
+          <p className="text-sm text-gray-600">
+            Signed in as <span className="font-medium">{currentUser.email}</span>
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={loadDashboardData}
+            disabled={dataLoading}
+            className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium hover:bg-gray-50"
+          >
+            {dataLoading ? "Refreshing..." : "Refresh Data"}
+          </button>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="rounded-lg bg-gray-900 px-3 py-2 text-sm font-medium text-white hover:bg-gray-800"
+          >
+            Sign Out
+          </button>
+        </div>
+      </div>
+
+      {statusBanner && (
+        <div className="rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">
+          {statusBanner}
+        </div>
+      )}
+
+      {errorBanner && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          {errorBanner}
+        </div>
+      )}
+
+      {/* Manage Admins Section */}
+      <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
+        <h2 className="text-lg font-semibold text-gray-900">Manage Admins</h2>
+        <p className="mt-1 text-sm text-gray-600">
+          Super admin ({PRIMARY_ADMIN_EMAIL}) is protected and cannot be deleted. Add new
+          admins below.
+        </p>
+
+        <form onSubmit={handleAddAdmin} className="mt-4 grid gap-3 md:grid-cols-3">
+          <input
+            type="email"
+            placeholder="New admin email (e.g. team@bazaarhub.com)"
+            value={newAdminEmail}
+            onChange={(e) => setNewAdminEmail(e.target.value)}
+            required
+            className="rounded-lg border border-gray-300 px-3 py-2 text-sm"
+          />
+
+          <input
+            type="password"
+            placeholder="Password (min 6 chars, optional)"
+            value={newAdminPassword}
+            onChange={(e) => setNewAdminPassword(e.target.value)}
+            className="rounded-lg border border-gray-300 px-3 py-2 text-sm"
+          />
+
+          <div className="flex items-center gap-2">
+            <label className="flex items-center gap-2 text-xs text-gray-700">
+              <input
+                type="checkbox"
+                checked={createAuthAccount}
+                onChange={(e) => setCreateAuthAccount(e.target.checked)}
+              />
+              Create Auth login
+            </label>
+            <button
+              type="submit"
+              disabled={addingAdmin}
+              className="ml-auto rounded-lg bg-black px-4 py-2 text-sm font-medium text-white hover:bg-gray-800 disabled:opacity-50"
+            >
+              {addingAdmin ? "Adding..." : "Add Admin"}
+            </button>
+          </div>
+        </form>
+
+        <div className="mt-5 divide-y divide-gray-100 border-t">
+          {admins.map((adm) => {
+            const clean = normalizeEmail(adm.email);
+            const isProtected = clean === PRIMARY_ADMIN_EMAIL || Boolean(adm.protected);
+            return (
+              <div
+                key={clean}
+                className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm"
+              >
+                <div>
+                  <span className="font-medium text-gray-900">{clean}</span>{" "}
+                  <span className="ml-2 rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-700">
+                    {isProtected ? "Protected Super Admin" : adm.role || "admin"}
+                  </span>
                 </div>
-              )}
-            </section>
 
-            {/* All Products Management */}
-            <section className="rounded-md border border-gray-200 bg-white p-6 shadow-sm">
-              <h2 className="mb-4 border-b border-gray-200 pb-3 text-lg font-bold text-gray-900">
-                Firestore Products ({products.length})
-              </h2>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleSendPasswordLink(clean)}
+                    className="rounded border border-gray-300 px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                  >
+                    Send Password Link
+                  </button>
 
-              {products.length === 0 ? (
-                <p className="text-xs text-gray-500">
-                  Firestore `products` collection mein abhi koi item nahi hai.
-                </p>
-              ) : (
-                <div className="divide-y divide-gray-200">
-                  {products.map((prod) => (
-                    <div
-                      key={prod.id}
-                      className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs"
+                  {!isProtected && (
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveAdmin(clean)}
+                      className="rounded border border-red-300 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
                     >
-                      <div>
-                        <p className="font-bold text-gray-900">
-                          {prod.title || "Untitled"}
-                        </p>
-                        <p className="mt-0.5 text-gray-600">
-                          {prod.category || "General"} • Seller:{" "}
-                          {prod.sellerName || "BazaarHub Seller"} • Stock:{" "}
-                          {prod.stock ?? 0} • ₹
-                          {Number(prod.price || 0).toLocaleString("en-IN")}
-                        </p>
-                      </div>
-
-                      <button
-                        type="button"
-                        disabled={busyId === prod.id}
-                        onClick={() => handleDeleteProduct(prod.id)}
-                        className="inline-flex items-center gap-1 rounded border border-red-300 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        {busyId === prod.id ? "Deleting..." : "Delete"}
-                      </button>
-                    </div>
-                  ))}
+                      Remove
+                    </button>
+                  )}
                 </div>
-              )}
-            </section>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* All Orders Section */}
+      <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
+        <h2 className="text-lg font-semibold text-gray-900">
+          All Orders ({orders.length})
+        </h2>
+
+        {orders.length === 0 ? (
+          <p className="mt-3 text-sm text-gray-500">No orders found.</p>
+        ) : (
+          <div className="mt-4 space-y-4">
+            {orders.map((order) => (
+              <div
+                key={order.id}
+                className="flex flex-wrap items-start justify-between gap-4 rounded-lg border border-gray-200 p-4"
+              >
+                <div className="space-y-1 text-sm">
+                  <p className="font-semibold text-gray-900">Order #{order.id}</p>
+                  <p className="text-gray-600">
+                    Customer: {order.customerName || order.customerEmail || "N/A"} | City:{" "}
+                    {order.city || "N/A"}
+                  </p>
+                  <p className="text-gray-600">
+                    Payment: {order.paymentMethod || "COD"} | Total: ₹
+                    {order.totalAmount ?? 0}
+                  </p>
+                  {Array.isArray(order.items) && order.items.length > 0 && (
+                    <p className="text-xs text-gray-500">
+                      Items:{" "}
+                      {order.items
+                        .map(
+                          (item) =>
+                            `${item.title || item.name || "Item"} x${
+                              item.quantity || item.qty || 1
+                            }`
+                        )
+                        .join(", ")}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label className="text-xs font-medium text-gray-700">Status:</label>
+                  <select
+                    value={order.status || "Confirmed"}
+                    onChange={(e) =>
+                      handleOrderStatusChange(order.id, e.target.value as OrderStatus)
+                    }
+                    className="rounded-lg border border-gray-300 px-3 py-1.5 text-sm"
+                  >
+                    {ORDER_STATUSES.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            ))}
           </div>
         )}
-      </main>
-    </div>
+      </section>
+
+      {/* Firestore Products Section */}
+      <section className="rounded-xl border border-gray-200 bg-white p-6 shadow-sm">
+        <h2 className="text-lg font-semibold text-gray-900">
+          Firestore Products ({products.length})
+        </h2>
+
+        {products.length === 0 ? (
+          <p className="mt-3 text-sm text-gray-500">No products found.</p>
+        ) : (
+          <div className="mt-4 divide-y divide-gray-100">
+            {products.map((prod) => (
+              <div
+                key={prod.id}
+                className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+              >
+                <div>
+                  <p className="font-medium text-gray-900">{prod.title || prod.id}</p>
+                  <p className="text-xs text-gray-500">
+                    Category: {prod.category || "General"} | Seller:{" "}
+                    {prod.sellerName || "BazaarHub"} | Stock: {prod.stock ?? 0} | Price: ₹
+                    {prod.price ?? 0}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleDeleteProduct(prod.id)}
+                  className="rounded-lg border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50"
+                >
+                  Delete
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </main>
   );
 }
